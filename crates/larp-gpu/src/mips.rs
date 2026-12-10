@@ -1930,6 +1930,8 @@ thread_local! {
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    let handout_timed = handout_time::HandOut::start();
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
@@ -2680,6 +2682,109 @@ const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const COUNTS: usize = 44;
 
+/// A measurement of the hand-out's own cost, for the record (a
+/// `diagnostics` build only): how long each loaded texture's hand-out keeps
+/// the placing thread ([`hand_out_loaded`]), and — where the detile went to
+/// the detile thread ([`send_detile`]) — how long the texture is from its
+/// hand-out to its landing. Cumulative since the start and never reset; said
+/// by [`line`] whenever a count moved.
+#[cfg(feature = "diagnostics")]
+#[allow(dead_code)]
+mod handout_time {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    /// Each bucket's upper bound, in microseconds; the last takes the rest.
+    const EDGES: [u64; 15] = [25, 50, 100, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 65_000, 131_000, 262_000, 524_000];
+    const BUCKETS: usize = EDGES.len() + 1;
+
+    /// Loaded hand-outs on the placing thread: all of their times — the
+    /// hand-out's own, whatever it did there.
+    static HANDED: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+    /// Deferred jobs, from the hand-out to the landing.
+    static LANDED: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+    static HANDED_SUM_US: AtomicU64 = AtomicU64::new(0);
+    static HANDED_MAX_US: AtomicU64 = AtomicU64::new(0);
+    static LANDED_SUM_US: AtomicU64 = AtomicU64::new(0);
+    static LANDED_MAX_US: AtomicU64 = AtomicU64::new(0);
+    /// What [`line`] last said, so it speaks only when something moved.
+    static SAID: AtomicU64 = AtomicU64::new(0);
+
+    fn bucket(us: u64) -> usize {
+        EDGES.iter().position(|&edge| us <= edge).unwrap_or(EDGES.len())
+    }
+
+    fn count(buckets: &[AtomicU64; BUCKETS]) -> u64 {
+        buckets.iter().map(|b| b.load(Relaxed)).sum()
+    }
+
+    /// One hand-out that took `d` on the placing thread.
+    fn handed(d: Duration) {
+        let us = d.as_micros() as u64;
+        HANDED[bucket(us)].fetch_add(1, Relaxed);
+        HANDED_SUM_US.fetch_add(us, Relaxed);
+        HANDED_MAX_US.fetch_max(us, Relaxed);
+    }
+
+    /// One deferred job, landed `d` after its hand-out.
+    pub(super) fn landing(d: Duration) {
+        let us = d.as_micros() as u64;
+        LANDED[bucket(us)].fetch_add(1, Relaxed);
+        LANDED_SUM_US.fetch_add(us, Relaxed);
+        LANDED_MAX_US.fetch_max(us, Relaxed);
+    }
+
+    /// The hand-out's clock, on the placing thread: it counts the hand-out
+    /// when it is dropped, however the function returns. `at` is the moment
+    /// a deferred job measures its landing from.
+    pub(super) struct HandOut {
+        pub(super) at: Instant,
+    }
+
+    impl HandOut {
+        pub(super) fn start() -> Self {
+            HandOut { at: Instant::now() }
+        }
+    }
+
+    impl Drop for HandOut {
+        fn drop(&mut self) {
+            handed(self.at.elapsed());
+        }
+    }
+
+    fn said(buckets: &[AtomicU64; BUCKETS]) -> String {
+        let mut s = String::new();
+        for (i, b) in buckets.iter().enumerate() {
+            let n = b.load(Relaxed);
+            match EDGES.get(i) {
+                Some(edge) => s.push_str(&format!(" <= {edge} us: {n}")),
+                None => s.push_str(&format!(" over {} us: {n}", EDGES[EDGES.len() - 1])),
+            }
+        }
+        s
+    }
+
+    /// The counts since the start, when any moved since the last time.
+    pub(super) fn line() {
+        let (handed_n, landed_n) = (count(&HANDED), count(&LANDED));
+        let now = handed_n + landed_n;
+        if now == SAID.swap(now, Relaxed) {
+            return;
+        }
+        let (hs, hm) = (HANDED_SUM_US.load(Relaxed), HANDED_MAX_US.load(Relaxed));
+        let (ls, lm) = (LANDED_SUM_US.load(Relaxed), LANDED_MAX_US.load(Relaxed));
+        tracing::debug!(
+            "loaded hand-out times since the start: {handed_n} hand-outs on the placing thread, mean {} us, longest {hm} us;{}; \
+             deferred jobs landed {landed_n}, hand-out to landing mean {} us, longest {lm} us;{}",
+            hs / handed_n.max(1),
+            said(&HANDED),
+            ls / landed_n.max(1),
+            said(&LANDED),
+        );
+    }
+}
+
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
@@ -2703,6 +2808,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+        handout_time::line();
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
             let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
